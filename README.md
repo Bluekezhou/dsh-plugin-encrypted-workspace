@@ -1,0 +1,51 @@
+# DSH 加密工作区（Linux）
+
+### 在 Web 页面操作（无需终端）
+
+打开 **设置 → 加密工作区**。Web 管理器只管理当前 DSH Host 用户的 `~/dsh-vault`：第一次创建卷并确认口令，有卷则直接解锁。解锁后在新会话的工作目录选择器里选择面板显示的 `work` 绝对路径。结束后离开该工作目录、关闭占用它的程序，再回到面板卸载。面板不会强制卸载或删除文件，也不会把当前会话自动切换到其他目录。操作口令只在专用密码框输入，不要粘贴到聊天里。
+
+密码框支持 HTTPS、同机 localhost 和指定的 VPN 入口 `http://172.21.80.197:7891`。其他远程 HTTP 地址不接收密码。VPN 入口用随客户端打包的 node-forge 1.4.4 完成 RSA-OAEP/SHA-256，加密随机数来自浏览器；插件不会自行判定 VPN 是否连接。Web 管理器挂载到正在运行的 DSH Host 所在的命名空间，属于普通挂载；它不会把现有 Web 服务切换到私有模式。仅挂载在 `work` 内的文件受卷加密保护，不会加密已有项目或聊天记录。
+
+### 可选：用终端管理其他卷或启动私有 DSH
+
+以下命令应在宿主机自己的交互终端执行。
+
+```bash
+VAULT="$HOME/ai/dsh-plugins/encrypted-workspace/bin/workspace-vault"
+BASE="$HOME/dsh-vault-demo"   # 选一个新目录，勿与原项目重叠
+mkdir -m 700 -- "$BASE" && mkdir -m 700 -- "$BASE/cipher" "$BASE/work"
+"$VAULT" init "$BASE/cipher"
+```
+
+`cipher` 是持久保存、备份的密文目录（备份应包含配置和隐藏文件）；`work` 是查看明文的空挂载点。不要把密文目录当工作区，不要覆盖现有目录。两种用法二选一：
+
+### 本机同一用户可访问
+
+```bash
+"$VAULT" mount "$BASE/cipher" "$BASE/work"
+(cd "$BASE/work" && dsh tui)
+# 此时同一用户的编辑器也可以打开 work。先关闭占用目录的应用，再上锁：
+"$VAULT" unmount "$BASE/cipher" "$BASE/work"
+```
+
+### 仅向新启动的 DSH 进程树提供正常路径视图
+
+```bash
+"$VAULT" private "$BASE/cipher" "$BASE/work"
+```
+
+私有挂载必须在启动 DSH **之前**建立。已经运行的 Web 服务不会因此获得访问权。在新 DSH 中建立测试文件时，宿主的另一个终端应仍然看到空的 `work`。如果私有命名空间或挂载失败，不要在裸挂载目录继续工作，也不要把公共挂载当作私有模式使用。
+
+**隔离边界：** 私有模式隔离的是挂载表，不是针对宿主 root 或同 UID 恶意程序的强制访问控制；例如有权限的进程仍可能通过 `/proc` 访问明文。若其他本机进程不可信，请使用独立系统账户或虚拟机。两个模式均不保护已经发送给模型的数据、DSH 的会话记录、日志、工具缓存、编辑器备份或被子进程复制到工作区外的文件。不要在两个位置同时挂载同一密文目录。
+
+### 在真实主机上验收
+
+需要 Linux、Python 3、可访问的 `/dev/fuse`、gocryptfs、fusermount3（或 fusermount）和 util-linux；私有模式还需允许创建挂载和 PID 命名空间，非 root 用户还需用户命名空间。默认启动 `dsh tui`；如需其他 profile，在 `private` 参数后附 `--` 及 DSH 参数。插件按 profile 安装，当前 Web profile 中可让助手调用 `encrypted_workspace_status` 查询当前会话目录位于哪种挂载；该工具不能解锁，也不会推断整盘是否加密。
+
+自动测试：在插件目录运行 `python3 -m unittest discover -s tests -v`，无 FUSE 设备时跳过真实挂载往返测试。手动验收请使用一次性的新卷：
+
+1. 普通挂载后，在 `work` 写入一个测试文件，从第二个终端读取。卸载后 `work` 应为空，重新挂载后文件内容应保持不变。
+2. 卸载普通挂载，再执行 `private`。新 DSH 中应能读取测试文件并通过子进程修改；在外部终端执行 `mountpoint "$BASE/work"` 应返回非零，且不能在这个路径看到测试文件。
+3. 退出新 DSH，再次私有打开，确认修改仍在。输错口令必须失败，不能启动到一个未加密的空工作区。
+
+设计参考本机的 [pi-secure 启动器](../../pi-toolkit/src/secure/bin/pi-secure) 和 [私有命名空间验收](../../pi-toolkit/tests/conformance/secure-private-ns.test.ts)。

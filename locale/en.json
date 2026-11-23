@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Encrypted workspace",
+    "description": "Create, unlock and unmount a gocryptfs workspace in Web settings, or ask whether the current session uses an encrypted mount."
+  }
+}

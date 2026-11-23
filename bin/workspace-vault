@@ -1,0 +1,297 @@
+#!/usr/bin/python3 -I
+"""Linux gocryptfs workspace launcher. No password is handled by Python."""
+import argparse
+import fcntl
+import os
+import re
+import resource
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refused(reason)
+
+
+def binary(name):
+    path = shutil.which(name)
+    require(path and os.path.isabs(path), f'{name} not found on absolute PATH')
+    return path
+
+
+def directory(raw, create=False):
+    p = Path(raw)
+    require(str(p) == raw and raw.startswith('/') and not raw.startswith('//') and
+            p != Path('/') and '..' not in p.parts and all(32 <= ord(c) != 127 for c in raw),
+            'expected canonical absolute non-root directory path')
+    # Reject path substitutions by other users (allow sticky /tmp with an owned child).
+    trusted = {0, os.geteuid(), os.stat('/').st_uid}
+    for component in (*reversed(p.parents), p):
+        try:
+            st = component.lstat()
+        except FileNotFoundError:
+            if not (create and component == p):
+                raise
+            component.mkdir(mode=0o700)
+            st = component.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in trusted,
+                f'untrusted directory or symbolic link: {component}')
+        if component == p:
+            require(st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700,
+                    f'expected owned mode 0700 directory: {component}')
+        else:
+            require(not (st.st_mode & 0o022) or st.st_mode & stat.S_ISVTX,
+                    f'writable non-sticky ancestor: {component}')
+    return p
+
+
+def config(cipher):
+    st = (cipher / 'gocryptfs.conf').lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1
+            and not st.st_mode & 0o077, 'unsafe gocryptfs.conf')
+
+
+def lease(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refused(f'vault or mountpoint busy: {directory}') from None
+    return fd
+
+
+def decode(value):
+    return os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), value))
+
+
+def mounts():
+    rows = []
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        left, right = line.split(b' - ', 1)
+        a, b = left.split(), right.split()
+        rows.append((int(a[0]), decode(a[3]), Path(decode(a[4])), b[0], decode(b[1]),
+                     set(a[5].split(b',')) | set(b[2].split(b',')), a[6:]))
+    return rows
+
+
+def beneath(path, root):
+    return path == root or root in path.parents
+
+
+def expected(rows, cipher, target):
+    matches = [r for r in rows if beneath(r[2], target)]
+    if len(matches) != 1:
+        return None
+    mid, root, point, fs, source, options, _ = matches[0]
+    if (point == target and root == '/' and fs == b'fuse.gocryptfs' and source == str(cipher)
+            and (b'user_id=%d' % os.geteuid()) in options and b'allow_other' not in options
+            and {b'nodev', b'nosuid'} <= options):
+        return mid
+    return None
+
+
+def clear(rows, cipher, target=None):
+    require(not any(beneath(r[2], cipher) or r[4] == str(cipher) for r in rows),
+            'cipher directory is mounted, contains a mount or is already in use')
+    if target:
+        require(not any(beneath(r[2], target) for r in rows) and not any(target.iterdir()),
+                'mountpoint is mounted, contains a mount or is not empty')
+
+
+def terminal():
+    # Do not accept piped passwords, or disclose init recovery keys in captured output.
+    require(os.isatty(0), 'password entry requires a foreground controlling TTY')
+    tty = open('/dev/tty', 'r+b', buffering=0)
+    require(os.tcgetpgrp(tty.fileno()) == os.getpgrp(), 'not in foreground on controlling TTY')
+    return tty
+
+
+def detach(cipher, target):
+    require(expected(mounts(), cipher, target), 'not the expected exclusive gocryptfs mount')
+    tool = 'fusermount3' if shutil.which('fusermount3') else 'fusermount'
+    subprocess.run([binary(tool), '-u', str(target)], check=True)
+    require(not any(beneath(r[2], target) for r in mounts()), 'mount still present')
+
+
+def start(cipher, target, tty, *, pass_stdin=False):
+    # Foreground gocryptfs inherits both flock descriptors for its entire lifetime, even
+    # after a normal `mount` launcher returns. No lockfiles or PID-based stale leases.
+    locks = []
+    proc = None
+    try:
+        for path in (cipher, target):
+            locks.append(lease(path))
+        clear(mounts(), cipher, target)
+        config(cipher)
+        proc = subprocess.Popen([binary('gocryptfs'), '-fg', '-q', '-nodev', '-nosuid',
+                                 *(['-passfile', '/dev/stdin'] if pass_stdin else []),
+                                 '-fsname', str(cipher), '--', str(cipher), str(target)],
+                                pass_fds=locks, stdin=tty,
+                                stdout=subprocess.DEVNULL if pass_stdin else tty,
+                                stderr=subprocess.DEVNULL if pass_stdin else tty,
+                                start_new_session=True)
+        deadline = time.monotonic() + 180
+        while proc.poll() is None and time.monotonic() < deadline:
+            mid = expected(mounts(), cipher, target)
+            if mid:
+                # Fail closed if an incompatible daemon discarded either inherited lease.
+                while locks:
+                    fd = locks[-1]
+                    # Reopen the same inode (even for the now-covered mountpoint),
+                    # then drop our copy and check a different open file description.
+                    probe = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                    try:
+                        os.close(locks.pop())
+                        try:
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                        raise Refused('gocryptfs did not retain the mount lease')
+                    finally:
+                        os.close(probe)
+                return proc, mid
+            time.sleep(.05)
+        raise Refused('gocryptfs failed, timed out or produced an unexpected mount')
+    except BaseException:
+        if proc and proc.poll() is None:
+            stop(proc)
+        raise
+    finally:
+        for fd in locks:
+            os.close(fd)
+
+
+def stop(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def private(cipher, target, args, parent_ns):
+    require(os.getpid() == 1 and os.readlink('/proc/self/ns/mnt') != parent_ns and
+            not any(tag.startswith((b'shared:', b'master:', b'propagate_from:'))
+                    for r in mounts() for tag in r[6]), 'not a private mount/PID namespace')
+    dsh = binary('dsh')
+    tty = terminal()
+    proc, mid = start(cipher, target, tty)
+    try:
+        # Pin the verified mount for cwd; DSH cannot fall through onto the empty
+        # backing directory if somebody unmounts between verification and launch.
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = Path(f'/proc/self/fdinfo/{fd}').read_bytes()
+            require(re.search(rb'^mnt_id:\s*' + str(mid).encode() + rb'$', info, re.M)
+                    and expected(mounts(), cipher, target) == mid and proc.poll() is None,
+                    'mount changed before DSH launch')
+            os.fchdir(fd)
+        finally:
+            os.close(fd)
+        app = subprocess.Popen([dsh, *(args or ['tui'])])
+        while app.poll() is None:
+            if proc.poll() is not None or expected(mounts(), cipher, target) != mid:
+                stop(app)
+                raise Refused('private mount lost; stopped DSH')
+            time.sleep(.15)
+        return app.returncode if app.returncode >= 0 else 128 - app.returncode
+    finally:
+        os.chdir('/')
+        try:
+            if expected(mounts(), cipher, target) == mid:
+                detach(cipher, target)
+        finally:
+            if proc.poll() is None:
+                stop(proc)
+            # Exiting PID 1 terminates any remaining DSH descendants / namespace holders.
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='workspace-vault', description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    commands = {'init': 'initialize an empty cipher directory',
+                'mount': 'mount an initialized volume in this namespace',
+                'unmount': 'unmount only the verified volume',
+                'private': 'mount in a private namespace and run DSH (default: dsh tui)'}
+    for name, help_text in commands.items():
+        cmd = sub.add_parser(name, help=help_text,
+                             epilog='Append -- DSH_ARGS... to select the DSH profile or options.'
+                             if name == 'private' else None)
+        cmd.add_argument('cipherdir')
+        if name != 'init':
+            cmd.add_argument('mountpoint')
+    outer = None
+    if argv[:1] == ['_private'] and len(argv) >= 2:
+        outer = argv[1]
+        argv = ['private', *argv[2:]]
+    args = []
+    if argv[:1] == ['private'] and '--' in argv:
+        i = argv.index('--')
+        argv, args = argv[:i], argv[i + 1:]
+    options = parser.parse_args(argv)
+    require(sys.platform.startswith('linux'), 'Linux required')
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.umask(0o077)
+    name = options.cmd
+    if name != 'unmount':
+        tty = terminal()
+    cipher = directory(options.cipherdir, create=name == 'init')
+    if name == 'init':
+        fd = lease(cipher)
+        try:
+            clear(mounts(), cipher)
+            require(not any(cipher.iterdir()), 'cipher directory must be empty')
+            subprocess.run([binary('gocryptfs'), '-init', '--', str(cipher)], check=True,
+                           stdin=tty, stdout=tty, stderr=tty)
+            config(cipher)
+        finally:
+            os.close(fd)
+        return 0
+    raw = Path(options.mountpoint)
+    require(not beneath(cipher, raw) and not beneath(raw, cipher), 'directories overlap')
+    target = directory(options.mountpoint, create=name != 'unmount')
+    config(cipher)
+    if name == 'mount':
+        start(cipher, target, tty)
+    elif name == 'unmount':
+        detach(cipher, target)
+    elif outer is not None:
+        return private(cipher, target, args, outer)
+    else:
+        clear(mounts(), cipher, target)
+        ns = os.readlink('/proc/self/ns/mnt')
+        cmd = [binary('unshare'), '--mount', '--pid', '--fork', '--kill-child', '--mount-proc',
+               '--propagation', 'private']
+        if os.geteuid() != 0:
+            cmd += ['--map-current-user', '--keep-caps']
+        os.execv(cmd[0], [*cmd, str(Path(__file__).resolve()), '_private', ns,
+                          str(cipher), str(target), '--', *args])
+    return 0
+
+
+def interrupted(signum, _frame):
+    raise Refused(f'interrupted by signal {signum}')
+
+
+if __name__ == '__main__':
+    try:
+        for signum in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(signum, interrupted)
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, Refused, subprocess.CalledProcessError) as e:
+        print(f'workspace-vault: {e}', file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

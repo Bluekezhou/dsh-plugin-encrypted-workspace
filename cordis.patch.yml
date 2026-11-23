@@ -1,0 +1,7 @@
+- insert:
+    - id: encrypted-workspace
+      name: dsh-plugin-encrypted-workspace
+      config: {}
+    - id: encrypted-workspace-web-api
+      name: dsh-plugin-encrypted-workspace/web-api-v3
+      config: {}

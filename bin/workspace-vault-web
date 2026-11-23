@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""Internal fixed-volume adapter for the web host. No CLI path or secret arguments."""
+import os
+import resource
+import runpy
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+vault = runpy.run_path(str(Path(__file__).resolve().with_name('workspace-vault')))
+base = Path.home() / 'dsh-vault'
+cipher, work = base/'cipher', base/'work'
+
+
+def status():
+    import json
+    state = 'blocked'
+    try:
+        rows = vault['mounts']()
+        for directory in (base, cipher, work):
+            if os.path.lexists(directory):
+                vault['directory'](str(directory))
+        if vault['expected'](rows, cipher, work):
+            state = 'mounted'
+        elif not any(vault['beneath'](r[2], work) or vault['beneath'](r[2], cipher) or r[4] == str(cipher) for r in rows) and not (work.exists() and any(work.iterdir())):
+            if not cipher.exists() or not any(cipher.iterdir()):
+                state = 'absent'
+            else:
+                vault['config'](cipher)
+                state = 'locked'
+    except (OSError, vault['Refused']):
+        pass
+    result = dict(state=state, cipher=str(cipher), work=str(work), fuse=os.access('/dev/fuse', os.R_OK | os.W_OK))
+    return result
+
+
+def main():
+    import json
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.umask(0o077)
+    # The profile service may start without the user's interactive PATH.
+    os.environ['PATH'] = os.pathsep.join([str(Path.home()/'.local/bin'), '/usr/local/bin', '/usr/bin', '/bin'])
+    action, = sys.argv[1:]
+    before = status()
+    if action == 'status':
+        print(json.dumps(before)); return
+    needed = {'init':'absent', 'mount':'locked', 'unmount':'mounted'}[action]
+    if before['state'] != needed:
+        sys.exit('vault: BUSY_OR_UNSAFE')
+    if action == 'mount' and not before['fuse']:
+        sys.exit('vault: NO_FUSE')
+    if action != 'unmount' and not shutil.which('gocryptfs'):
+        sys.exit('vault: UNAVAILABLE')
+    vault['directory'](str(base), create=True)
+    vault['directory'](str(cipher), create=action=='init')
+    if action == 'unmount':
+        try:
+            vault['detach'](cipher, work)
+        except (subprocess.CalledProcessError, OSError, vault['Refused']):
+            sys.exit('vault: UNMOUNT_FAILED')
+    else:
+        secret = bytearray(sys.stdin.buffer.read(129))
+        if not 1 <= len(secret) <= 128 or any(c in (0,10,13) for c in secret):
+            sys.exit('vault: INVALID_PASSWORD')
+        # Anonymous pipe reopened by gocryptfs, never inherited in argv/environment.
+        r, w = os.pipe()
+        try:
+            os.write(w, secret); os.write(w, b'\n')
+        finally:
+            secret[:] = b'\x00'*len(secret); os.close(w)
+        with os.fdopen(r, 'rb', buffering=0) as stream:
+            if action == 'init':
+                fd = vault['lease'](cipher)
+                try:
+                    vault['clear'](vault['mounts'](), cipher)
+                    vault['require'](not any(cipher.iterdir()), 'not empty')
+                    proc = subprocess.run([vault['binary']('gocryptfs'), '-q', '-init', '-passfile', '/dev/stdin', '--', str(cipher)], stdin=stream, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                    if proc.returncode: sys.exit('vault: INIT_FAILED')
+                    vault['config'](cipher)
+                finally:
+                    os.close(fd)
+            else:
+                vault['directory'](str(work), create=True)
+                try:
+                    vault['start'](cipher, work, stream, pass_stdin=True)
+                except (OSError, vault['Refused']):
+                    sys.exit('vault: MOUNT_FAILED')
+    print(json.dumps(status()))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError, vault['Refused']):
+        sys.exit('vault: BUSY_OR_UNSAFE')
