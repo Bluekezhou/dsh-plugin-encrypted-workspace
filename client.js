@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
       zh: {
         title: '加密工作区', cipher: '密文目录', work: '工作目录', status: '卷状态', refresh: '刷新状态',
         absent: '尚未创建', locked: '已锁定', mounted: '已解锁并挂载', blocked: '路径或挂载不安全', unknown: '未确认',
-        init: '创建加密卷', mount: '解锁并挂载', unmount: '卸载并锁定', password: '卷密码', repeat: '确认卷密码',
+        init: '创建加密卷', mount: '解锁并挂载', unmount: '卸载并锁定', password: '卷密码', convert: '复制到新私有卷', newPassword: '新私有卷密码', convertHint: '先停止向 ~/dsh-vault/work 写入的程序。转换会把该目录复制到新卷 ~/dsh-vault-private，原目录仍保留明文。不会启动私有 DSH 会话。', converted: '新私有卷已创建。原目录仍保留明文。要打开新卷，请在宿主机终端运行：', CONVERT_FAILED: '转换失败，源目录仍然保留。请检查可用空间、主机依赖和目标目录；失败可能留下不完整的新卷。', repeat: '确认卷密码',
         privacy: '密码只用于本次操作，不保存，也不发送到聊天。', insecure: '请通过 HTTPS 或本机 localhost 打开设置，才能输入卷密码。',
         noFuse: 'Host 未检测到可用的 FUSE；目前无法挂载。', working: '正在处理…', mountedHint: '新建会话时选择上方工作目录。卸载前请关闭正在使用它的会话和终端。',
         created: '加密卷已创建。', unlocked: '加密卷已挂载。', detached: '加密卷已卸载。', mismatch: '两次密码不同，请重新输入。',
@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
       en: {
         title: 'Encrypted workspace', cipher: 'Ciphertext directory', work: 'Working directory', status: 'Volume status', refresh: 'Refresh status',
         absent: 'Not created', locked: 'Locked', mounted: 'Unlocked and mounted', blocked: 'Unsafe path or mount', unknown: 'Not verified',
-        init: 'Create volume', mount: 'Unlock and mount', unmount: 'Unmount and lock', password: 'Volume password', repeat: 'Confirm password',
+        init: 'Create volume', mount: 'Unlock and mount', unmount: 'Unmount and lock', password: 'Volume password', convert: 'Copy to new private volume', newPassword: 'New private volume password', convertHint: 'Stop programs writing to ~/dsh-vault/work first. Conversion copies this directory to a new volume at ~/dsh-vault-private. The source stays in plaintext. No private DSH session is started.', converted: 'Private volume created. The source remains in plaintext. To open the new volume, run this in a Host terminal:', CONVERT_FAILED: 'Conversion failed. Your source is retained. Check free space, Host dependencies and the destination; an incomplete volume may remain.', repeat: 'Confirm password',
         privacy: 'The password is used for this operation only. It is not saved or sent to chat.', insecure: 'Open Settings over HTTPS or on localhost to enter a volume password.',
         noFuse: 'The Host has no available FUSE device; mounting is unavailable.', working: 'Working…', mountedHint: 'Select the working directory for a new session. Close sessions and terminals using it before unmounting.',
         created: 'Volume created.', unlocked: 'Volume mounted.', detached: 'Volume unmounted.', mismatch: 'Passwords do not match. Enter them again.',
@@ -38,7 +38,7 @@ window.__ModuleLoader__.load({
         FORBIDDEN: 'This connection cannot manage the volume.', EXPIRED: 'The challenge expired. Enter the password again.', connection: 'Host status could not be verified. Check the connection and refresh.',
       },
     };
-    const errors = new Set(['INVALID_PASSWORD', 'INVALID_REQUEST', 'BUSY_OR_UNSAFE', 'NO_FUSE', 'MOUNT_FAILED', 'INIT_FAILED', 'UNMOUNT_FAILED', 'UNAVAILABLE', 'FORBIDDEN', 'EXPIRED']);
+    const errors = new Set(['INVALID_PASSWORD', 'INVALID_REQUEST', 'BUSY_OR_UNSAFE', 'NO_FUSE', 'MOUNT_FAILED', 'CONVERT_FAILED', 'INIT_FAILED', 'UNMOUNT_FAILED', 'UNAVAILABLE', 'FORBIDDEN', 'EXPIRED']);
     const states = new Set(['absent', 'locked', 'mounted', 'blocked']);
     function secure() {
       const { protocol, hostname } = window.location;
@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
       const buf = await window.crypto.subtle.encrypt({ name: 'RSA-OAEP', label }, key, bytes);
       return { challenge, ciphertext: btoa(String.fromCharCode(...new Uint8Array(buf))) };
     }
-    const css = `.dsh-vault{display:grid;gap:14px;color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.5}.dsh-vault p,.dsh-vault dl,.dsh-vault dd{margin:0}.dsh-vault dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px}.dsh-vault dt,.dsh-vault small{color:var(--dsw-alias-label-secondary)}.dsh-vault code{overflow-wrap:anywhere}.dsh-vault label{display:grid;gap:4px;max-width:30em}.dsh-vault button,.dsh-vault input{font:inherit;color:inherit;background:var(--dsw-alias-bg-module-platform);border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:6px 12px}.dsh-vault button:enabled:hover{background:var(--dsw-alias-interactive-bg-hover)}.dsh-vault button:disabled{opacity:.55}.dsh-vault button:enabled{cursor:pointer}.dsh-vault .buttons{display:flex;gap:8px;flex-wrap:wrap}.dsh-vault [role=alert]{color:var(--dsw-alias-state-error-primary)}`;
+    const css = `.dsh-vault{display:grid;gap:14px;color:var(--dsw-alias-label-primary);font:var(--dsw-font-s-14)}.dsh-vault small{font:var(--dsw-font-xxs-12)}.dsh-vault p,.dsh-vault dl,.dsh-vault dd{margin:0}.dsh-vault dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px}.dsh-vault dt,.dsh-vault small{color:var(--dsw-alias-label-secondary)}.dsh-vault code{overflow-wrap:anywhere;font-family:var(--ds-font-family-code,monospace);font-size:inherit}.dsh-vault label{display:grid;gap:4px;max-width:30em}.dsh-vault button,.dsh-vault input{font:inherit;color:inherit;background:var(--dsw-alias-bg-module-platform);border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:6px 12px}.dsh-vault button:enabled:hover{background:var(--dsw-alias-interactive-bg-hover)}.dsh-vault button:disabled{opacity:.55}.dsh-vault button:enabled{cursor:pointer}.dsh-vault .buttons{display:flex;gap:8px;flex-wrap:wrap}.dsh-vault [role=alert]{color:var(--dsw-alias-state-error-primary)}`;
     function Page({ t, call }) {
       const [info, setInfo] = React.useState(null), [busy, setBusy] = React.useState(false);
       const [error, setError] = React.useState(''), [notice, setNotice] = React.useState('');
@@ -87,25 +87,25 @@ window.__ModuleLoader__.load({
         const snapshot = async () => {
           const v = await rpc('status');
           if (!states.has(v?.state) || typeof v.fuse !== 'boolean') throw 'connection';
-          setInfo({ state: v.state, cipher: v.cipher, work: v.work, fuse: v.fuse });
+          setInfo({ state: v.state, cipher: v.cipher, work: v.work, fuse: v.fuse, canConvert: v.canConvert === true });
           return v;
         };
         let failure = '';
         try {
-          if (action === 'init' || action === 'mount') {
+          if (action === 'init' || action === 'mount' || action === 'convert') {
             if (!secure() || !password.current) throw 'insecure';
-            if (action === 'init' && password.current.value !== repeat.current?.value) throw 'mismatch';
+            if ((action === 'init' || action === 'convert') && password.current.value !== repeat.current?.value) throw 'mismatch';
             bytes = new TextEncoder().encode(password.current.value);
             clearInputs();
             if (!bytes.length || bytes.length > 128 || bytes.some(b => b === 0 || b === 10 || b === 13)) throw 'INVALID_PASSWORD';
             // Acquire a fresh short-lived challenge after entry; never send the password itself.
             const fresh = await snapshot();
-            if (fresh.state !== (action === 'init' ? 'absent' : 'locked')) throw 'BUSY_OR_UNSAFE';
+            if (action === 'convert' ? fresh.canConvert !== true : fresh.state !== (action === 'init' ? 'absent' : 'locked')) throw 'BUSY_OR_UNSAFE';
             const sealed = await seal(action, fresh, bytes);
             bytes.fill(0);
             await rpc(action, sealed);
           } else if (action === 'unmount') await rpc(action);
-          if (action !== 'status') setNotice({ init: 'created', mount: 'unlocked', unmount: 'detached' }[action]);
+          if (action !== 'status') setNotice({ init: 'created', mount: 'unlocked', unmount: 'detached', convert: 'converted' }[action]);
         } catch (e) { failure = typeof e === 'string' ? e : 'connection'; }
         finally { bytes?.fill(0); clearInputs(); }
         try { await snapshot(); }
@@ -118,25 +118,28 @@ window.__ModuleLoader__.load({
         void run('status');
         return () => { active.current?.abort(); active.current = null; };
       }, []);
-      const action = { absent: 'init', locked: 'mount', mounted: 'unmount' }[state];
-      const needsPassword = action === 'init' || action === 'mount';
-      const allowed = secure() && (action !== 'mount' || info?.fuse);
+      const action = info?.canConvert ? 'convert' : { absent: 'init', locked: 'mount', mounted: 'unmount' }[state];
+      const needsRepeat = action === 'init' || action === 'convert';
+      const needsPassword = needsRepeat || action === 'mount';
+      const allowed = secure() && (!['mount', 'convert'].includes(action) || info?.fuse);
       function field(key, ref) {
         return h('label', { key }, t(key), h('input', { ref, type: 'password', autoComplete: 'off', spellCheck: false,
           autoCapitalize: 'none', disabled: busy, onKeyDown: e => { if (!e.isComposing && e.key === 'Enter') { e.preventDefault();
-            if (ref === password && action === 'init') repeat.current?.focus(); else void run(action); } } }));
+            if (ref === password && needsRepeat) repeat.current?.focus(); else void run(action); } } }));
       }
       return h('section', { className: 'dsh-vault', 'aria-label': t('title') }, h('style', null, css),
         h('dl', null, h('dt', null, t('status')), h('dd', null, t(state)),
           ...[['cipher', '~/dsh-vault/cipher'], ['work', '~/dsh-vault/work']].flatMap(([k, path]) => [
             h('dt', { key: k }, t(k)), h('dd', { key: k + '-path' }, h('code', null, info?.[k] || path))])),
         state === 'mounted' && h('p', null, t('mountedHint')),
+        action === 'convert' && h('p', null, t('convertHint')),
         !secure() && h('p', null, t('insecure')), info?.fuse === false && h('p', null, t('noFuse')),
-        needsPassword && allowed && field('password', password), action === 'init' && allowed && field('repeat', repeat),
+        needsPassword && allowed && field(action === 'convert' ? 'newPassword' : 'password', password), needsRepeat && allowed && field('repeat', repeat),
         needsPassword && allowed && h('small', null, t('privacy')),
         h('div', { className: 'buttons' }, action && h('button', { type: 'button', disabled: busy || (needsPassword && !allowed), onClick: () => void run(action) }, t(action)),
           h('button', { type: 'button', disabled: busy, onClick: () => void run('status') }, t('refresh'))),
-        h('p', { role: 'status' }, busy ? t('working') : notice ? t(notice) : ''), error && h('p', { role: 'alert' }, t(error)));
+        h('p', { role: 'status' }, busy ? t('working') : notice ? t(notice) : '',
+          notice === 'converted' && h('code', { style: { display: 'block' } }, 'workspace-vault private "$HOME/dsh-vault-private/cipher" "$HOME/dsh-vault-private/work"')), error && h('p', { role: 'alert' }, t(error)));
     }
     return {
       inject: ['slots', 'locale', 'connection'],

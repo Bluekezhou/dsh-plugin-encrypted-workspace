@@ -29,7 +29,7 @@ def binary(name):
     return path
 
 
-def directory(raw, create=False):
+def directory(raw, create=False, fresh=False):
     p = Path(raw)
     require(str(p) == raw and raw.startswith('/') and not raw.startswith('//') and
             p != Path('/') and '..' not in p.parts and all(32 <= ord(c) != 127 for c in raw),
@@ -37,6 +37,8 @@ def directory(raw, create=False):
     # Reject path substitutions by other users (allow sticky /tmp with an owned child).
     trusted = {0, os.geteuid(), os.stat('/').st_uid}
     for component in (*reversed(p.parents), p):
+        if fresh and component == p:
+            component.mkdir(mode=0o700)  # exclusive, never reuse a partial import
         try:
             st = component.lstat()
         except FileNotFoundError:
@@ -181,13 +183,44 @@ def stop(proc):
         proc.wait()
 
 
-def private(cipher, target, args, parent_ns):
+def import_tree(source):
+    # cwd is the pinned, verified private mount. Transfer children, not source
+    # root attributes: the vault root must remain mode 0700.
+    require(not any(Path('.').iterdir()), 'import requires an empty volume')
+    def entries():
+        return b''.join(os.fsencode(p.name) + b'\0' for p in sorted(source.iterdir()))
+    names = entries()
+    for directory, dirs, files in os.walk(source, onerror=raise_error):
+        for name in dirs + files:
+            mode = (Path(directory) / name).lstat().st_mode
+            require(any(test(mode) for test in (stat.S_ISREG, stat.S_ISDIR, stat.S_ISLNK)),
+                    'unsupported special file in source')
+    cmd = [binary('rsync'), '-rlptHAX', '--from0', '--files-from=-']
+    paths = ['--', str(source) + '/', './']
+    subprocess.run(cmd + paths, input=names, check=True)
+    result = subprocess.run(cmd + ['--dry-run', '--checksum', '--itemize-changes'] + paths,
+                            input=names, stdout=subprocess.PIPE, check=True)
+    require(not result.stdout and entries() == names, 'import verification failed; keep source')
+
+
+def raise_error(err):
+    raise err
+
+
+def verify_private(parent_ns):
     require(os.getpid() == 1 and os.readlink('/proc/self/ns/mnt') != parent_ns and
             not any(tag.startswith((b'shared:', b'master:', b'propagate_from:'))
                     for r in mounts() for tag in r[6]), 'not a private mount/PID namespace')
-    dsh = binary('dsh')
-    tty = terminal()
-    proc, mid = start(cipher, target, tty)
+
+
+def private(cipher, target, args, parent_ns, source=None, *, password_stream=None):
+    verify_private(parent_ns)
+    require(password_stream is None or source is not None, 'unexpected password stream')
+    dsh = binary('dsh') if source is None else None
+    if source is not None:
+        require(not any(beneath(r[2], source) for r in mounts()), 'source contains a mount')
+    tty = terminal() if password_stream is None else password_stream
+    proc, mid = start(cipher, target, tty, pass_stdin=password_stream is not None)
     try:
         # Pin the verified mount for cwd; DSH cannot fall through onto the empty
         # backing directory if somebody unmounts between verification and launch.
@@ -200,6 +233,10 @@ def private(cipher, target, args, parent_ns):
             os.fchdir(fd)
         finally:
             os.close(fd)
+        if source is not None:
+            import_tree(source)
+            require(expected(mounts(), cipher, target) == mid, 'private mount lost during import')
+            return 0
         app = subprocess.Popen([dsh, *(args or ['tui'])])
         while app.poll() is None:
             if proc.poll() is not None or expected(mounts(), cipher, target) != mid:
@@ -232,7 +269,13 @@ def main(argv):
         cmd.add_argument('cipherdir')
         if name != 'init':
             cmd.add_argument('mountpoint')
+    convert = sub.add_parser('convert', help='copy an ordinary directory into a new private vault')
+    convert.add_argument('source')
+    convert.add_argument('new_volume')
     outer = None
+    if argv[:1] == ['_convert'] and len(argv) >= 2:
+        outer = argv[1]
+        argv = ['convert', *argv[2:]]
     if argv[:1] == ['_private'] and len(argv) >= 2:
         outer = argv[1]
         argv = ['private', *argv[2:]]
@@ -247,6 +290,25 @@ def main(argv):
     name = options.cmd
     if name != 'unmount':
         tty = terminal()
+    if name == 'convert':
+        source = Path(options.source)
+        base = Path(options.new_volume)
+        require(source.is_absolute() and source.is_dir() and source.resolve() == source and
+                base.is_absolute() and base.resolve() == base and
+                not beneath(source, base) and not beneath(base, source),
+                'expected separate canonical absolute source and new volume paths')
+        require(not os.path.lexists(base), 'new volume already exists')
+        require(not any(beneath(r[2], source) for r in mounts()), 'source contains a mount')
+        binary('rsync')
+        if outer is None:
+            launch_namespace('_convert', [str(source), str(base)])
+        require(os.getpid() == 1 and os.readlink('/proc/self/ns/mnt') != outer,
+                'conversion needs a private namespace')
+        directory(str(base), fresh=True)
+        cipher, target = base/'cipher', base/'work'
+        subprocess.run([str(Path(__file__).resolve()), 'init', str(cipher)], check=True)
+        directory(str(target), fresh=True)
+        return private(cipher, target, [], outer, source)
     cipher = directory(options.cipherdir, create=name == 'init')
     if name == 'init':
         fd = lease(cipher)
@@ -271,14 +333,17 @@ def main(argv):
         return private(cipher, target, args, outer)
     else:
         clear(mounts(), cipher, target)
-        ns = os.readlink('/proc/self/ns/mnt')
-        cmd = [binary('unshare'), '--mount', '--pid', '--fork', '--kill-child', '--mount-proc',
-               '--propagation', 'private']
-        if os.geteuid() != 0:
-            cmd += ['--map-current-user', '--keep-caps']
-        os.execv(cmd[0], [*cmd, str(Path(__file__).resolve()), '_private', ns,
-                          str(cipher), str(target), '--', *args])
+        launch_namespace('_private', [str(cipher), str(target), '--', *args])
     return 0
+
+
+def launch_namespace(action, args, executable=None):
+    ns = os.readlink('/proc/self/ns/mnt')
+    cmd = [binary('unshare'), '--mount', '--pid', '--fork', '--kill-child', '--mount-proc',
+           '--propagation', 'private']
+    if os.geteuid() != 0:
+        cmd += ['--map-current-user', '--keep-caps']
+    os.execv(cmd[0], [*cmd, str(executable or Path(__file__).resolve()), action, ns, *args])
 
 
 def interrupted(signum, _frame):

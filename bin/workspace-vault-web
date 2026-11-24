@@ -11,11 +11,68 @@ from pathlib import Path
 vault = runpy.run_path(str(Path(__file__).resolve().with_name('workspace-vault')))
 base = Path.home() / 'dsh-vault'
 cipher, work = base/'cipher', base/'work'
+private_base = Path.home() / 'dsh-vault-private'
+
+
+def eligible(rows):
+    vault['directory'](str(base))
+    vault['directory'](str(work))
+    if os.path.lexists(cipher):
+        vault['directory'](str(cipher))
+    return (not os.path.lexists(private_base) and
+            not any(vault['beneath'](r[2], base) or r[4] == str(cipher) for r in rows) and
+            any(work.iterdir()))
+
+
+def read_secret():
+    secret = bytearray(129)
+    n = sys.stdin.buffer.readinto(secret)
+    if not n or n > 128 or any(c in (0, 10, 13) for c in memoryview(secret)[:n]):
+        secret[:] = bytes(len(secret))
+        sys.exit('vault: INVALID_PASSWORD')
+    del secret[n:]
+    return secret
+
+
+def secret_pipe(secret, end=b'\n'):
+    r, w = os.pipe()
+    try:
+        with os.fdopen(w, 'wb', buffering=0) as out:
+            out.write(secret); out.write(end)
+        return os.fdopen(r, 'rb', buffering=0)
+    except BaseException:
+        os.close(r)
+        raise
+
+
+def convert(parent_ns):
+    # init + unlock consume separate anonymous pipes. Never persist a password,
+    # inherit it through argv/env, or expose recovery output to the Web host.
+    vault['verify_private'](parent_ns)
+    vault['require'](eligible(vault['mounts']()), 'source or destination changed')
+    fd = vault['lease'](work)
+    try:
+        secret = read_secret()
+        try:
+            with secret_pipe(secret) as init_input, secret_pipe(secret) as unlock_input:
+                secret[:] = bytes(len(secret))
+                vault['directory'](str(private_base), fresh=True)
+                encrypted = vault['directory'](str(private_base/'cipher'), fresh=True)
+                target = vault['directory'](str(private_base/'work'), fresh=True)
+                subprocess.run([vault['binary']('gocryptfs'), '-q', '-init', '-passfile',
+                                '/dev/stdin', '--', str(encrypted)], stdin=init_input,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=60)
+                vault['config'](encrypted)
+                vault['private'](encrypted, target, [], parent_ns, work, password_stream=unlock_input)
+        finally:
+            secret[:] = bytes(len(secret))
+    finally:
+        os.close(fd)
 
 
 def status():
-    import json
     state = 'blocked'
+    can_convert = False
     try:
         rows = vault['mounts']()
         for directory in (base, cipher, work):
@@ -29,9 +86,11 @@ def status():
             else:
                 vault['config'](cipher)
                 state = 'locked'
+        can_convert = state == 'blocked' and eligible(rows)
     except (OSError, vault['Refused']):
         pass
-    result = dict(state=state, cipher=str(cipher), work=str(work), fuse=os.access('/dev/fuse', os.R_OK | os.W_OK))
+    result = dict(state=state, cipher=str(cipher), work=str(work), canConvert=can_convert,
+                  fuse=os.access('/dev/fuse', os.R_OK | os.W_OK))
     return result
 
 
@@ -41,10 +100,30 @@ def main():
     os.umask(0o077)
     # The profile service may start without the user's interactive PATH.
     os.environ['PATH'] = os.pathsep.join([str(Path.home()/'.local/bin'), '/usr/local/bin', '/usr/bin', '/bin'])
+    if len(sys.argv) == 3 and sys.argv[1] == '_convert':
+        try:
+            convert(sys.argv[2])
+        except (OSError, vault['Refused'], subprocess.SubprocessError):
+            sys.exit('vault: CONVERT_FAILED')
+        print(json.dumps(status())); return
     action, = sys.argv[1:]
     before = status()
     if action == 'status':
         print(json.dumps(before)); return
+    if action == 'convert':
+        if not before['canConvert']: sys.exit('vault: BUSY_OR_UNSAFE')
+        if not before['fuse']: sys.exit('vault: NO_FUSE')
+        if not all(shutil.which(t) for t in ('rsync', 'gocryptfs', 'unshare')) or not (
+                shutil.which('fusermount3') or shutil.which('fusermount')):
+            sys.exit('vault: UNAVAILABLE')
+        secret = read_secret()
+        try:
+            with secret_pipe(secret, end=b'') as stream:
+                os.dup2(stream.fileno(), 0)
+        finally:
+            secret[:] = bytes(len(secret))
+        vault['launch_namespace']('_convert', [], Path(__file__).resolve())
+        raise RuntimeError('exec returned')
     needed = {'init':'absent', 'mount':'locked', 'unmount':'mounted'}[action]
     if before['state'] != needed:
         sys.exit('vault: BUSY_OR_UNSAFE')

@@ -2,16 +2,18 @@
 
 ### 在 Web 页面操作（无需终端）
 
-打开 **设置 → 加密工作区**。Web 管理器只管理当前 DSH Host 用户的 `~/dsh-vault`：第一次创建卷并确认口令，有卷则直接解锁。解锁后在新会话的工作目录选择器里选择面板显示的 `work` 绝对路径。结束后离开该工作目录、关闭占用它的程序，再回到面板卸载。面板不会强制卸载或删除文件，也不会把当前会话自动切换到其他目录。操作口令只在专用密码框输入，不要粘贴到聊天里。
+打开 **设置 → 加密工作区**。日常挂载面板管理当前 DSH Host 用户的 `~/dsh-vault`：第一次创建卷并确认口令，有卷则直接解锁。解锁后在新会话的工作目录选择器里选择面板显示的 `work` 绝对路径。结束后离开该工作目录、关闭占用它的程序，再回到面板卸载。面板不会强制卸载或删除文件，也不会把当前会话自动切换到其他目录。操作口令只在专用密码框输入，不要粘贴到聊天里。
 
 密码框支持 HTTPS、同机 localhost 和指定的 VPN 入口 `http://172.21.80.197:7891`。其他远程 HTTP 地址不接收密码。VPN 入口用随客户端打包的 node-forge 1.4.4 完成 RSA-OAEP/SHA-256，加密随机数来自浏览器；插件不会自行判定 VPN 是否连接。Web 管理器挂载到正在运行的 DSH Host 所在的命名空间，属于普通挂载；它不会把现有 Web 服务切换到私有模式。仅挂载在 `work` 内的文件受卷加密保护，不会加密已有项目或聊天记录。
+
+**从 Web 转换为私有卷：** 当 `~/dsh-vault/work` 是符合安全检查的非空普通目录，且 `~/dsh-vault-private` 不存在时，面板提供转换操作。先停止写入源目录，再在面板设置新卷密码并确认。转换复制并校验数据，保留原明文；不会切换当前会话，也不会自动启动私有 DSH。完成后可用下面的 `private` 命令打开新卷。失败后不要删除源文件；已存在的目标不会被覆盖。
 
 ### 可选：用终端管理其他卷或启动私有 DSH
 
 以下命令应在宿主机自己的交互终端执行。
 
 ```bash
-VAULT="$HOME/ai/dsh-plugins/encrypted-workspace/bin/workspace-vault"
+VAULT="$HOME/ai/dsh-plugins/dsh-plugin-encrypted-workspace/bin/workspace-vault"
 BASE="$HOME/dsh-vault-demo"   # 选一个新目录，勿与原项目重叠
 mkdir -m 700 -- "$BASE" && mkdir -m 700 -- "$BASE/cipher" "$BASE/work"
 "$VAULT" init "$BASE/cipher"
@@ -27,6 +29,19 @@ mkdir -m 700 -- "$BASE" && mkdir -m 700 -- "$BASE/cipher" "$BASE/work"
 # 此时同一用户的编辑器也可以打开 work。先关闭占用目录的应用，再上锁：
 "$VAULT" unmount "$BASE/cipher" "$BASE/work"
 ```
+
+### 从普通目录转换为私有加密工作区
+
+先关闭会修改源目录的程序。在宿主机交互终端运行（需 `rsync` 和下述私有模式依赖）：
+
+```bash
+VAULT="$HOME/ai/dsh-plugins/dsh-plugin-encrypted-workspace/bin/workspace-vault"
+BASE="$HOME/dsh-vault-private"  # 必须尚不存在，不能位于源目录内
+"$VAULT" convert "$HOME/dsh-vault/work" "$BASE" &&
+  "$VAULT" private "$BASE/cipher" "$BASE/work"
+```
+
+`convert` 在独立挂载命名空间创建新卷，按终端提示设置并再次输入卷密码，复制包括隐藏文件在内的内容，校验后卸载。它不会覆盖现有卷、移动或删除源目录；原件仍是明文。符号链接原样保留，不会把链接指向的外部文件加密。源目录不能是挂载点、包含子挂载或特殊设备等文件。失败时可能留下不完整的新卷，排查后请选择新的目标路径重试。以后直接运行第二行命令中的 `private` 子命令打开新卷，无需重复转换。
 
 ### 仅向新启动的 DSH 进程树提供正常路径视图
 

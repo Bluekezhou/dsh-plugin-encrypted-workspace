@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 const helper = fileURLToPath(new URL('./bin/workspace-vault-web', import.meta.url));
 const keyPair = promisify(generateKeyPair);
 const states = new Set(['absent', 'locked', 'mounted', 'blocked']);
-const helperErrors = new Set(['INVALID_PASSWORD', 'BUSY_OR_UNSAFE', 'NO_FUSE', 'MOUNT_FAILED', 'INIT_FAILED', 'UNMOUNT_FAILED', 'UNAVAILABLE']);
+const helperErrors = new Set(['INVALID_PASSWORD', 'BUSY_OR_UNSAFE', 'NO_FUSE', 'MOUNT_FAILED', 'INIT_FAILED', 'CONVERT_FAILED', 'UNMOUNT_FAILED', 'UNAVAILABLE']);
 const failure = code => ({ ok: false, error: { code, message: code, details: {} } });
 const exact = (obj, keys) => obj !== null && typeof obj === 'object' && !Array.isArray(obj) &&
   Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj, k));
@@ -21,7 +21,7 @@ function run(action, secret) {
   return new Promise(resolve => {
     const child = execFile(helper, [action], {
       cwd: '/', env: { HOME: home, PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' },
-      timeout: 120000, maxBuffer: 8192, encoding: 'utf8', windowsHide: true,
+      timeout: action === 'convert' ? 0 : 120000, maxBuffer: 8192, encoding: 'utf8', windowsHide: true,
     }, (error, stdout, stderr) => {
       if (error) {
         const code = /^vault: ([A-Z_]+)\n?$/.exec(stderr)?.[1];
@@ -30,7 +30,7 @@ function run(action, secret) {
       try {
         const value = JSON.parse(stdout);
         if (states.has(value.state) && typeof value.fuse === 'boolean' && value.cipher === cipher && value.work === work) {
-          return resolve({ ok: true, value: { state: value.state, cipher, work, fuse: value.fuse } });
+          return resolve({ ok: true, value: { state: value.state, cipher, work, fuse: value.fuse, canConvert: value.canConvert === true } });
         }
       } catch { /* fail closed */ }
       resolve(failure('UNAVAILABLE'));
@@ -57,7 +57,7 @@ function createVaultHandler(ctx) {
   // API peers can also be owners; only the authenticated browser peer is allowed.
   return async (action, payload, signal, peer) => {
     if (!peer || peer.id !== connection.browserPeer.id || peer.principal.kind !== 'owner') return failure('FORBIDDEN');
-    const keyed = action === 'init' || action === 'mount';
+    const keyed = action === 'init' || action === 'mount' || action === 'convert';
     if ((!keyed && action !== 'status' && action !== 'unmount') ||
         !exact(payload, keyed ? ['challenge', 'ciphertext'] : [])) return failure('INVALID_REQUEST');
     if (disposed || signal.aborted) return failure('UNAVAILABLE');
@@ -96,7 +96,7 @@ function createVaultHandler(ctx) {
 export const inject = ['webServer', 'connection'];
 export function apply(ctx) {
   const handle = createVaultHandler(ctx);
-  for (const action of ['status', 'init', 'mount', 'unmount']) {
+  for (const action of ['status', 'init', 'mount', 'unmount', 'convert']) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `/encrypted-workspace-v3/${action}`, async handler(req, res) {
       res.setHeader('cache-control', 'no-store');
       const end = status => { res.writeHead(status); res.end(); };
