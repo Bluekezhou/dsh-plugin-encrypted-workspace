@@ -9,6 +9,9 @@
 //     so it keeps access after being reparented (setsid, nohup, parent exit).
 //   - Identities are (tgid, starttime); a reused PID never inherits a grant.
 //   - Revoking a root, or the root exiting, drops the root and its members.
+//   - Optionally, every process inside a fixed cgroup v2 subtree (for example
+//     the systemd unit running DSH) is admitted, so a restarted service keeps
+//     access without a new password.
 package pidgate
 
 import (
@@ -41,6 +44,42 @@ type Gate struct {
 	members map[int]member // tgid -> remembered membership
 	verify  func(password []byte) bool
 	pwMu    sync.Mutex // serialises password checks (scrypt is expensive)
+	cgroups []string   // admitted cgroup v2 subtrees, fixed at mount time
+}
+
+// AllowCgroups admits every process inside these cgroup v2 paths
+// (as printed after "0::" in /proc/<pid>/cgroup). Call before serving.
+func (g *Gate) AllowCgroups(paths []string) {
+	g.cgroups = append(g.cgroups, paths...)
+}
+
+func cgroupOf(pid int) (string, error) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "0::"); ok {
+			return v, nil
+		}
+	}
+	return "", errors.New("no cgroup v2 entry")
+}
+
+func (g *Gate) inCgroup(pid int) bool {
+	if len(g.cgroups) == 0 {
+		return false
+	}
+	cg, err := cgroupOf(pid)
+	if err != nil {
+		return false
+	}
+	for _, c := range g.cgroups {
+		if cg == c || strings.HasPrefix(cg, c+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // New returns a gate that verifies grant passwords with verify.
@@ -146,6 +185,9 @@ func (g *Gate) Admit(tid uint32) bool {
 	tgid, err := tgidOf(int(tid))
 	if err != nil {
 		return false
+	}
+	if g.inCgroup(tgid) {
+		return true
 	}
 	ppid, start, err := procStat(tgid)
 	if err != nil {
@@ -267,7 +309,8 @@ type response struct {
 	Ok      bool    `json:"ok"`
 	Error   string  `json:"error,omitempty"`
 	Allowed *bool   `json:"allowed,omitempty"`
-	Grants  []Grant `json:"grants,omitempty"`
+	Grants  []Grant  `json:"grants,omitempty"`
+	Cgroups []string `json:"cgroups,omitempty"`
 }
 
 // Listen creates the control socket (mode 0600) at path. A stale socket left
@@ -374,7 +417,7 @@ func (g *Gate) handle(c *net.UnixConn) {
 		}
 		reply(response{Ok: true, Allowed: &allowed})
 	case "list":
-		reply(response{Ok: true, Grants: g.Grants()})
+		reply(response{Ok: true, Grants: g.Grants(), Cgroups: g.cgroups})
 	default:
 		reply(response{Error: "INVALID_REQUEST"})
 	}
@@ -388,6 +431,23 @@ func (g *Gate) checkPassword(pw []byte) bool {
 		return false
 	}
 	return true
+}
+
+// ParseCgroups parses a comma separated list of absolute cgroup v2 paths.
+func ParseCgroups(s string) ([]string, error) {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if !strings.HasPrefix(f, "/") || f == "/" || strings.Contains(f, "/../") ||
+			strings.HasSuffix(f, "/..") || strings.HasSuffix(f, "/") {
+			return nil, fmt.Errorf("invalid cgroup %q", f)
+		}
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 // ParsePids parses a comma separated list of PIDs.
