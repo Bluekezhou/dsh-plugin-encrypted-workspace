@@ -1,0 +1,9 @@
+# Opt-in only: use after an offline migration. Do not hot-swap active writers.
+- id: session-persistence-jsonl
+  name: '@deepseek-ai/dsh-session-persistence-jsonl'
+  disabled: true
+- insert:
+    - id: encrypted-workspace-session-persistence
+      name: dsh-plugin-encrypted-workspace/session-service
+      config:
+        root: !!js dshHomePath('sessions')

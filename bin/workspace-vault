@@ -390,7 +390,10 @@ def main(argv):
         if name == 'allow':
             tty = terminal()
             pid = options.pid or os.getppid()
-            password = getpass.getpass('Volume password: ', stream=tty)
+            # terminal() pins a binary fd for subprocess stdin. getpass needs a
+            # text prompt stream and opens /dev/tty itself when none is passed.
+            tty.close()
+            password = getpass.getpass('Volume password: ')
             try:
                 grant(target, pid, password)
             finally:

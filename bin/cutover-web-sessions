@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Run in a host terminal, not in a DSH session. No arguments = read-only plan.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+work="$HOME/dsh-vault/work"; cipher="$HOME/dsh-vault/cipher"
+patch=$(realpath -e -- "$here/../session-routing.patch.yml")
+unit=dsh.service
+show() { systemctl --user show "$unit" -p "$1" --value; }
+main=$(show MainPID); cg=$(show ControlGroup)
+[[ $(show ActiveState) == active && $main =~ ^[1-9][0-9]*$ && -n $cg ]]
+mapfile -d '' -t cmd < "/proc/$main/cmdline"
+[[ ${#cmd[@]} == 9 && ${cmd[2]} == --profile && ${cmd[3]} == web && ${cmd[4]} == --host && ${cmd[6]} == --port && ${cmd[8]} == --no-open ]]
+[[ -x ${cmd[0]} && -f ${cmd[1]} && -x "$here/gocryptfs-gate" ]]
+export DSH_INSTALL_DIR=$("${cmd[0]}" -e 'const {createRequire}=require("node:module"),fs=require("node:fs"),p=require("node:path");console.log(p.dirname(createRequire(fs.realpathSync(process.argv[1])).resolve("@deepseek-ai/dsh/package.json")))' "${cmd[1]}")
+[[ -n $DSH_INSTALL_DIR && -f $DSH_INSTALL_DIR/package.json ]]
+# Require default DSH_HOME (the supported deployment); do not guess custom roots.
+python3 - "$main" <<'PY'
+import os,sys,pathlib
+b=(pathlib.Path('/proc')/sys.argv[1]/'environ').read_bytes().split(b'\0'); e=dict(v.split(b'=',1) for v in b if b'=' in v)
+h=str(pathlib.Path.home()/'.dsh'); assert os.environ.get('DSH_HOME',h)==h and os.fsdecode(e.get(b'DSH_HOME',os.fsencode(h)))==h,'unexpected DSH_HOME'
+PY
+export DSH_HOME="$HOME/.dsh"
+"${cmd[0]}" "${cmd[1]}" --profile web --patch "$patch" --dump-config >/dev/null
+"${cmd[0]}" "$here/migrate-vault-sessions.mjs"
+[[ ${1:-} == --apply && $# == 1 ]] || { [[ $# == 0 ]] || exit 2; printf '%s\n' 'Preflight only: no service or data changes.'; exit; }
+[[ -t 0 && -t 1 ]] || { echo 'Use an interactive host terminal.' >&2; exit 2; }
+selfcg=$(awk -F: '$1==0 {print $3}' /proc/self/cgroup)
+[[ -n $selfcg && $selfcg != "$cg" && $selfcg != "$cg"/* ]] || { echo 'Do not stop DSH from its own service.' >&2; exit 2; }
+cd "$HOME"
+dropdir="$HOME/.config/systemd/user/$unit.d"; drop="$dropdir/80-encrypted-session-routing.conf"
+[[ ! -e $drop && ! -L $drop && -z $(show DropInPaths) ]] || { echo 'Existing service overrides require manual review.' >&2; exit 2; }
+# Build only for argv we can faithfully serialize without systemd specifier expansion.
+for arg in "${cmd[@]}" "$patch"; do [[ $arg =~ ^[A-Za-z0-9_./:-]+$ ]] || { echo 'Unexpected argv character.' >&2; exit 2; }; done
+# Set aside an inactive draft before stopping. Do not automatically restart the
+# old provider on a partial migration; it could start writing plaintext again.
+mkdir -p -- "$dropdir"; draft=$(mktemp "$dropdir/.session-routing.XXXXXX")
+printf '[Service]\nExecStart=\nExecStart=%s %s --profile web --patch %s --host %s --port %s --no-open\n' "${cmd[0]}" "${cmd[1]}" "$patch" "${cmd[5]}" "${cmd[7]}" > "$draft"
+systemctl --user stop "$unit"
+[[ $(show ActiveState) == inactive ]]
+if ! mountpoint -q -- "$work"; then
+  "$here/workspace-vault" mount --allow "$$" "$cipher" "$work"
+else
+  if ! python3 -c 'import os,sys;os.listdir(sys.argv[1])' "$work"; then "$here/workspace-vault" allow "$work" "$$"; fi
+fi
+"${cmd[0]}" "$here/migrate-vault-sessions.mjs" --apply
+# Publish atomically with no overwrite. Keep the draft and the plaintext rollback
+# copy until a new service process has successfully opened the original IDs.
+ln -- "$draft" "$drop"
+systemctl --user daemon-reload
+systemctl --user start "$unit"; new=$(show MainPID); [[ $new =~ ^[1-9][0-9]*$ && $new != "$main" ]]
+"$here/workspace-vault" allow "$work" "$new"
+printf 'New Host PID %s registered. Refresh the Web page and open the two historical sessions.\n' "$new"
