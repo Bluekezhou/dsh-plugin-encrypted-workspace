@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 CLI = Path(__file__).resolve().parents[1]/'bin/workspace-vault-web'
+GATE = CLI.with_name('gocryptfs-gate')
 
 
 class WebVault(unittest.TestCase):
@@ -50,7 +51,36 @@ class WebVault(unittest.TestCase):
         self.assertEqual(config.read_bytes(), previous)
         self.invoke('unmount', fail=True)
 
-    @unittest.skipUnless(os.access('/dev/fuse', os.R_OK | os.W_OK) and shutil.which('gocryptfs'), 'requires FUSE')
+    def gate(self, request):
+        import socket, hashlib
+        work = self.home/'dsh-vault/work'
+        sock = Path(f'/run/user/{os.geteuid()}/workspace-vault')/(hashlib.sha256(os.fsencode(str(work))).hexdigest()[:24]+'.sock')
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(sock)); s.sendall(json.dumps(request).encode()+b'\n')
+            return json.loads(s.makefile().readline())
+
+    @unittest.skipUnless(os.access('/dev/fuse', os.R_OK | os.W_OK) and shutil.which('gocryptfs') and GATE.exists(), 'requires FUSE and gocryptfs-gate')
+    def test_authorize_after_restart(self):
+        self.invoke('init', self.secret)
+        work = self.home/'dsh-vault/work'
+        try:
+            v = self.invoke('mount', self.secret)
+            self.assertEqual((v['state'], v['gated'], v['authorized']), ('mounted', True, True))
+            # Simulate a restarted host: our grant disappears.
+            self.assertTrue(self.gate({'op': 'revoke', 'pid': os.getpid()})['ok'])
+            with self.assertRaises(PermissionError):
+                os.listdir(work)
+            v = self.invoke('status')
+            self.assertEqual((v['gated'], v['authorized']), (True, False))
+            p = subprocess.run([CLI, 'authorize'], input=self.secret+b'X', capture_output=True, env=self.env, timeout=30)
+            self.assertIn(b'WRONG_PASSWORD', p.stderr)
+            self.assertTrue(self.invoke('authorize', self.secret)['authorized'])
+            os.listdir(work)
+            self.invoke('authorize', self.secret, fail=True)  # already authorized
+        finally:
+            if os.path.ismount(work): self.invoke('unmount')
+
+    @unittest.skipUnless(os.access('/dev/fuse', os.R_OK | os.W_OK) and shutil.which('gocryptfs') and GATE.exists(), 'requires FUSE and gocryptfs-gate')
     def test_mount_and_relock(self):
         self.invoke('init', self.secret)
         self.invoke('mount', self.secret+b'X', fail=True)

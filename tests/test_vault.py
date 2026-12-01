@@ -13,6 +13,30 @@ import time
 import unittest
 
 CLI = Path(__file__).resolve().parents[1] / 'bin/workspace-vault'
+GATE = CLI.with_name('gocryptfs-gate')
+
+
+def orphan_read(path):
+    """Read path from a process that is no longer our descendant (double fork)."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.close(r)
+        if os.fork():
+            os._exit(0)
+        os.setsid()
+        time.sleep(.3)  # parent has exited: reparented, never seen by the gate
+        try:
+            open(path).read(); code = b'0'
+        except PermissionError:
+            code = b'EACCES'
+        except OSError:
+            code = b'OTHER'
+        os.write(w, code); os._exit(0)
+    os.close(w)
+    os.waitpid(pid, 0)
+    with os.fdopen(r, 'rb') as f:
+        return f.read()
 
 
 def interact(argv, password, env, check=None):
@@ -77,7 +101,12 @@ class VaultTest(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertEqual((work/'keep').read_text(), 'untouched')
 
-    @unittest.skipUnless(os.access('/dev/fuse', os.R_OK | os.W_OK) and shutil.which('gocryptfs'), 'requires usable /dev/fuse and gocryptfs')
+    @unittest.skipUnless(os.access('/dev/fuse', os.R_OK | os.W_OK) and GATE.exists(), 'requires /dev/fuse and gate/build.sh')
+    def test_gate_probe(self):
+        p = subprocess.run([CLI.parents[1]/'gate/probe.sh', GATE], capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout.decode())
+
+    @unittest.skipUnless(os.access('/dev/fuse', os.R_OK | os.W_OK) and shutil.which('gocryptfs') and GATE.exists(), 'requires usable /dev/fuse, gocryptfs and gocryptfs-gate')
     def test_mount_visibility_and_roundtrip(self):
         root = Path(tempfile.mkdtemp(prefix='vault-probe-')).resolve()
         cipher, work = root/'cipher', root/'work'
@@ -100,6 +129,10 @@ class VaultTest(unittest.TestCase):
             run('mount', cipher, work)
             self.assertTrue(os.path.ismount(work))
             (work/'example').write_text('healthy')
+            # The calling process (our test) is registered; an unrelated process is not.
+            self.assertEqual(orphan_read(work/'example'), b'EACCES')
+            grants = subprocess.run([CLI, 'grants', work], capture_output=True, text=True, check=True)
+            self.assertIn(str(os.getpid()), grants.stdout)
             run('unmount', cipher, work)
             self.assertFalse((work/'example').exists())
             self.assertNotEqual(interact(['private', cipher, work], secret+'wrong', env)[0], 0)

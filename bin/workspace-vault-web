@@ -73,6 +73,7 @@ def convert(parent_ns):
 def status():
     state = 'blocked'
     can_convert = False
+    gated = authorized = False
     try:
         rows = vault['mounts']()
         for directory in (base, cipher, work):
@@ -80,6 +81,9 @@ def status():
                 vault['directory'](str(directory))
         if vault['expected'](rows, cipher, work):
             state = 'mounted'
+            # Our parent is the DSH host: the process tree the panel registers.
+            gated = vault['gated'](work)
+            authorized = vault['authorized'](work)
         elif not any(vault['beneath'](r[2], work) or vault['beneath'](r[2], cipher) or r[4] == str(cipher) for r in rows) and not (work.exists() and any(work.iterdir())):
             if not cipher.exists() or not any(cipher.iterdir()):
                 state = 'absent'
@@ -90,7 +94,8 @@ def status():
     except (OSError, vault['Refused']):
         pass
     result = dict(state=state, cipher=str(cipher), work=str(work), canConvert=can_convert,
-                  fuse=os.access('/dev/fuse', os.R_OK | os.W_OK))
+                  fuse=os.access('/dev/fuse', os.R_OK | os.W_OK),
+                  gated=gated, authorized=authorized)
     return result
 
 
@@ -124,6 +129,21 @@ def main():
             secret[:] = bytes(len(secret))
         vault['launch_namespace']('_convert', [], Path(__file__).resolve())
         raise RuntimeError('exec returned')
+    if action == 'authorize':
+        # Register the DSH host (our parent) after a host restart, or for a
+        # mount made elsewhere. The gate itself verifies the password.
+        if before['state'] != 'mounted' or not before['gated'] or before['authorized']:
+            sys.exit('vault: BUSY_OR_UNSAFE')
+        secret = read_secret()
+        try:
+            password = secret.decode()
+            secret[:] = bytes(len(secret))
+            vault['grant'](work, os.getppid(), password)
+        except vault['Refused'] as e:
+            sys.exit('vault: WRONG_PASSWORD' if 'password' in str(e) else 'vault: BUSY_OR_UNSAFE')
+        finally:
+            password = None
+        print(json.dumps(status())); return
     needed = {'init':'absent', 'mount':'locked', 'unmount':'mounted'}[action]
     if before['state'] != needed:
         sys.exit('vault: BUSY_OR_UNSAFE')
@@ -131,6 +151,11 @@ def main():
         sys.exit('vault: NO_FUSE')
     if action != 'unmount' and not shutil.which('gocryptfs'):
         sys.exit('vault: UNAVAILABLE')
+    if action == 'mount':
+        try:
+            vault['gate_binary']()
+        except vault['Refused']:
+            sys.exit('vault: UNAVAILABLE')
     vault['directory'](str(base), create=True)
     vault['directory'](str(cipher), create=action=='init')
     if action == 'unmount':
@@ -162,7 +187,7 @@ def main():
             else:
                 vault['directory'](str(work), create=True)
                 try:
-                    vault['start'](cipher, work, stream, pass_stdin=True)
+                    vault['start'](cipher, work, stream, pass_stdin=True, allow=[os.getppid()])
                 except (OSError, vault['Refused']):
                     sys.exit('vault: MOUNT_FAILED')
     print(json.dumps(status()))

@@ -1,0 +1,125 @@
+diff --git a/cli_args.go b/cli_args.go
+index 52061e3..e2497ea 100644
+--- a/cli_args.go
++++ b/cli_args.go
+@@ -20,6 +20,7 @@ import (
+ 
+ 	"github.com/rfjakob/gocryptfs/v2/internal/configfile"
+ 	"github.com/rfjakob/gocryptfs/v2/internal/exitcodes"
++	"github.com/rfjakob/gocryptfs/v2/internal/pidgate"
+ 	"github.com/rfjakob/gocryptfs/v2/internal/stupidgcm"
+ 	"github.com/rfjakob/gocryptfs/v2/internal/tlog"
+ )
+@@ -55,6 +56,10 @@ type argContainer struct {
+ 	_configCustom bool
+ 	// _ctlsockFd stores the control socket file descriptor (ctlsock stores the path)
+ 	_ctlsockFd net.Listener
++	// -gate-sock / -gate-allow: restrict plaintext access to registered PIDs
++	gate_sock, gate_allow string
++	_gate                 *pidgate.Gate
++	_gateListener         *net.UnixListener
+ 	// _forceOwner is, if non-nil, a parsed, validated Owner (as opposed to the string above)
+ 	_forceOwner *fuse.Owner
+ 	// _explicitScryptn is true then the user passed "-scryptn=xyz"
+@@ -209,6 +214,8 @@ func parseCliOpts(osArgs []string) (args argContainer) {
+ 	flagSet.StringVar(&args.config, "config", "", "Use specified config file instead of CIPHERDIR/gocryptfs.conf")
+ 	flagSet.StringVar(&args.ko, "ko", "", "Pass additional options directly to the kernel, comma-separated list")
+ 	flagSet.StringVar(&args.ctlsock, "ctlsock", "", "Create control socket at specified path")
++	flagSet.StringVar(&args.gate_sock, "gate-sock", "", "Only admit registered PIDs and their descendants; grant socket path")
++	flagSet.StringVar(&args.gate_allow, "gate-allow", "", "Comma separated PIDs admitted at mount time (requires -gate-sock)")
+ 	flagSet.StringVar(&args.fsname, "fsname", "", "Override the filesystem name")
+ 	flagSet.StringVar(&args.force_owner, "force_owner", "", "uid:gid pair to coerce ownership")
+ 	flagSet.StringVar(&args.trace, "trace", "", "Write execution trace to file")
+diff --git a/mount.go b/mount.go
+index 489ae31..ebc5d3a 100644
+--- a/mount.go
++++ b/mount.go
+@@ -30,6 +30,7 @@ import (
+ 	"github.com/rfjakob/gocryptfs/v2/internal/fusefrontend_reverse"
+ 	"github.com/rfjakob/gocryptfs/v2/internal/nametransform"
+ 	"github.com/rfjakob/gocryptfs/v2/internal/openfiletable"
++	"github.com/rfjakob/gocryptfs/v2/internal/pidgate"
+ 	"github.com/rfjakob/gocryptfs/v2/internal/tlog"
+ )
+ 
+@@ -103,6 +104,43 @@ func doMount(args *argContainer) {
+ 			}
+ 		}()
+ 	}
++	if args.gate_sock == "" && args.gate_allow != "" {
++		tlog.Fatal.Printf("-gate-allow requires -gate-sock")
++		os.Exit(exitcodes.Usage)
++	}
++	if args.gate_sock != "" {
++		// Validate before asking for the password, like -ctlsock.
++		if args.reverse || args.allow_other {
++			tlog.Fatal.Printf("-gate-sock cannot be combined with -reverse or -allow_other")
++			os.Exit(exitcodes.Usage)
++		}
++		pids, err := pidgate.ParsePids(args.gate_allow)
++		if err != nil {
++			tlog.Fatal.Printf("-gate-allow: %v", err)
++			os.Exit(exitcodes.Usage)
++		}
++		args.gate_sock, _ = filepath.Abs(args.gate_sock)
++		confPath := args.config
++		args._gate = pidgate.New(func(pw []byte) bool {
++			key, _, err := configfile.LoadAndDecrypt(confPath, pw)
++			for i := range key {
++				key[i] = 0
++			}
++			return err == nil
++		})
++		for _, p := range pids {
++			if err := args._gate.Allow(p, 0); err != nil {
++				tlog.Fatal.Printf("-gate-allow: %v", err)
++				os.Exit(exitcodes.Usage)
++			}
++		}
++		args._gateListener, err = pidgate.Listen(args.gate_sock)
++		if err != nil {
++			tlog.Fatal.Printf("gate-sock: %v", err)
++			os.Exit(exitcodes.CtlSock)
++		}
++		defer args._gateListener.Close()
++	}
+ 	// Initialize gocryptfs (read config file, ask for password, ...)
+ 	fs, wipeKeys := initFuseFrontend(args)
+ 	// Try to wipe secret keys from memory after unmount
+@@ -386,6 +424,14 @@ func initGoFuse(rootNode fs.InodeEmbedder, args *argContainer) *fuse.Server {
+ 			EntryTimeout:    &sec,
+ 		}
+ 	}
++	if args._gate != nil {
++		// Kernel-side dentry/attribute caches would answer other processes
++		// without asking the gate.
++		zero := time.Duration(0)
++		fuseOpts.NegativeTimeout = &zero
++		fuseOpts.AttrTimeout = &zero
++		fuseOpts.EntryTimeout = &zero
++	}
+ 	fuseOpts.NullPermissions = true
+ 	// The inode number for the root node must be manually set on mount
+ 	// https://github.com/hanwen/go-fuse/issues/399
+@@ -512,7 +558,20 @@ func initGoFuse(rootNode fs.InodeEmbedder, args *argContainer) *fuse.Server {
+ 		}
+ 	}
+ 
+-	srv, err := fs.Mount(args.mountpoint, rootNode, fuseOpts)
++	var srv *fuse.Server
++	if args._gate != nil {
++		raw := &pidgate.RawFS{RawFileSystem: fs.NewNodeFS(rootNode, fuseOpts), G: args._gate}
++		srv, err = fuse.NewServer(raw, args.mountpoint, &fuseOpts.MountOptions)
++		if err == nil {
++			go srv.Serve()
++			err = srv.WaitMount()
++		}
++		if err == nil {
++			go args._gate.Serve(args._gateListener)
++		}
++	} else {
++		srv, err = fs.Mount(args.mountpoint, rootNode, fuseOpts)
++	}
+ 	if err != nil {
+ 		tlog.Fatal.Printf("fs.Mount failed: %s", strings.TrimSpace(err.Error()))
+ 		if runtime.GOOS == "darwin" {

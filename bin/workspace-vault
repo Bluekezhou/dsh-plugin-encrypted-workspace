@@ -1,12 +1,21 @@
 #!/usr/bin/python3 -I
-"""Linux gocryptfs workspace launcher. No password is handled by Python."""
+"""Linux gocryptfs workspace launcher.
+
+Ordinary mounts use gocryptfs-gate: only registered processes and their
+descendants can read or list plaintext. Volume passwords for mounting are read
+by gocryptfs itself; `allow` reads one from the TTY and hands it to the gate.
+"""
 import argparse
 import fcntl
+import getpass
+import hashlib
+import json
 import os
 import re
 import resource
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -55,6 +64,73 @@ def directory(raw, create=False, fresh=False):
             require(not (st.st_mode & 0o022) or st.st_mode & stat.S_ISVTX,
                     f'writable non-sticky ancestor: {component}')
     return p
+
+
+def gate_binary():
+    path = Path(__file__).resolve().with_name('gocryptfs-gate')
+    require(path.is_file() and os.access(path, os.X_OK),
+            f'{path} missing; build it with gate/build.sh')
+    return str(path)
+
+
+def gate_socket(target):
+    """Per-mountpoint grant socket, derived from the canonical mountpoint path."""
+    runtime = Path(f'/run/user/{os.geteuid()}')
+    if runtime.is_dir() and runtime.stat().st_uid == os.geteuid():
+        base = directory(str(runtime / 'workspace-vault'), create=True)
+    else:
+        state = Path.home() / '.local/state'
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        base = directory(str(state / 'workspace-vault'), create=True)
+    return base / (hashlib.sha256(os.fsencode(str(target))).hexdigest()[:24] + '.sock')
+
+
+def start_time(pid):
+    raw = Path(f'/proc/{pid}/stat').read_bytes()
+    return int(raw[raw.rindex(b')') + 2:].split()[19])
+
+
+def gate_call(target, request, timeout=30):
+    path = gate_socket(target)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        try:
+            s.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise Refused('no process gate on this mountpoint') from None
+        payload = json.dumps(request).encode()
+        try:
+            s.sendall(payload + b'\n')
+        finally:
+            request.pop('password', None)
+        answer = s.makefile('rb').readline(65536)
+    return json.loads(answer or b'{}')
+
+
+def gated(target):
+    try:
+        return gate_call(target, {'op': 'list'}, timeout=5).get('ok') is True
+    except (OSError, ValueError, Refused):
+        return False
+
+
+def authorized(target):
+    """True when this process may list the mounted plaintext."""
+    try:
+        os.listdir(target)
+        return True
+    except PermissionError:
+        return False
+
+
+def grant(target, pid, password):
+    require(pid > 1, 'invalid pid')
+    reply = gate_call(target, {'op': 'allow', 'pid': pid, 'start': start_time(pid),
+                               'password': password})
+    if not reply.get('ok'):
+        raise Refused({'INVALID_PASSWORD': 'wrong volume password',
+                       'NO_SUCH_PROCESS': f'process {pid} not found'}.get(reply.get('error'),
+                                                                        'gate refused the request'))
 
 
 def config(cipher):
@@ -126,7 +202,7 @@ def detach(cipher, target):
     require(not any(beneath(r[2], target) for r in mounts()), 'mount still present')
 
 
-def start(cipher, target, tty, *, pass_stdin=False):
+def start(cipher, target, tty, *, pass_stdin=False, allow=None):
     # Foreground gocryptfs inherits both flock descriptors for its entire lifetime, even
     # after a normal `mount` launcher returns. No lockfiles or PID-based stale leases.
     locks = []
@@ -136,7 +212,14 @@ def start(cipher, target, tty, *, pass_stdin=False):
             locks.append(lease(path))
         clear(mounts(), cipher, target)
         config(cipher)
-        proc = subprocess.Popen([binary('gocryptfs'), '-fg', '-q', '-nodev', '-nosuid',
+        if allow is None:
+            exe, gate = binary('gocryptfs'), []
+        else:
+            # allow: PIDs whose process trees may use the plaintext.
+            require(allow and all(isinstance(p, int) and p > 1 for p in allow), 'invalid --allow')
+            exe = gate_binary()
+            gate = ['-gate-sock', str(gate_socket(target)), '-gate-allow', ','.join(map(str, allow))]
+        proc = subprocess.Popen([exe, '-fg', '-q', '-nodev', '-nosuid', *gate,
                                  *(['-passfile', '/dev/stdin'] if pass_stdin else []),
                                  '-fsname', str(cipher), '--', str(cipher), str(target)],
                                 pass_fds=locks, stdin=tty,
@@ -259,7 +342,8 @@ def main(argv):
     parser = argparse.ArgumentParser(prog='workspace-vault', description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
     commands = {'init': 'initialize an empty cipher directory',
-                'mount': 'mount an initialized volume in this namespace',
+                'mount': 'mount a volume readable only by registered process trees '
+                         '(default: the calling shell)',
                 'unmount': 'unmount only the verified volume',
                 'private': 'mount in a private namespace and run DSH (default: dsh tui)'}
     for name, help_text in commands.items():
@@ -269,6 +353,17 @@ def main(argv):
         cmd.add_argument('cipherdir')
         if name != 'init':
             cmd.add_argument('mountpoint')
+        if name == 'mount':
+            cmd.add_argument('--allow', metavar='PID', type=int, action='append',
+                             help='register this PID instead of the calling shell (repeatable)')
+    allow = sub.add_parser('allow', help='register a running process tree (asks for the volume password)')
+    allow.add_argument('mountpoint')
+    allow.add_argument('pid', type=int, nargs='?', help='default: the calling shell')
+    revoke = sub.add_parser('revoke', help='remove a registered process tree')
+    revoke.add_argument('mountpoint')
+    revoke.add_argument('pid', type=int)
+    grants = sub.add_parser('grants', help='list registered processes')
+    grants.add_argument('mountpoint')
     convert = sub.add_parser('convert', help='copy an ordinary directory into a new private vault')
     convert.add_argument('source')
     convert.add_argument('new_volume')
@@ -288,6 +383,32 @@ def main(argv):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
     name = options.cmd
+    if name in ('allow', 'revoke', 'grants'):
+        target = Path(options.mountpoint)
+        require(target.is_absolute() and str(target) == options.mountpoint and '..' not in target.parts,
+                'expected canonical absolute mountpoint path')
+        if name == 'allow':
+            tty = terminal()
+            pid = options.pid or os.getppid()
+            password = getpass.getpass('Volume password: ', stream=tty)
+            try:
+                grant(target, pid, password)
+            finally:
+                password = None
+            print(f'registered process tree of {pid}')
+        elif name == 'revoke':
+            require(gate_call(target, {'op': 'revoke', 'pid': options.pid}).get('ok'),
+                    f'{options.pid} was not registered')
+        else:
+            reply = gate_call(target, {'op': 'list'})
+            require(reply.get('ok'), 'gate refused the request')
+            for g in sorted(reply.get('grants', []), key=lambda g: g['pid']):
+                try:
+                    cmdline = Path(f"/proc/{g['pid']}/cmdline").read_bytes().replace(b'\0', b' ')
+                except OSError:
+                    cmdline = b'(exited)'
+                print(g['pid'], cmdline.decode(errors='replace').strip())
+        return 0
     if name != 'unmount':
         tty = terminal()
     if name == 'convert':
@@ -326,7 +447,7 @@ def main(argv):
     target = directory(options.mountpoint, create=name != 'unmount')
     config(cipher)
     if name == 'mount':
-        start(cipher, target, tty)
+        start(cipher, target, tty, allow=options.allow or [os.getppid()])
     elif name == 'unmount':
         detach(cipher, target)
     elif outer is not None:
