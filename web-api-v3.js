@@ -55,6 +55,15 @@ function createVaultHandler(ctx) {
     for (const token of challenges.keys()) consume(token);
   });
 
+  // A Host restart drops the volume grant. Once this Host can read the volume
+  // again, encrypted sessions that lost their Workspace meanwhile go back.
+  const repair = async () => {
+    const sessions = ctx.get?.('encryptedWorkspaceSessions');
+    if (!sessions) return 0;
+    try { return (await sessions.reattachUngrouped()).attached.length; }
+    catch (error) { ctx.logger?.warn(`encrypted-workspace: encrypted sessions were not returned to their workspaces: ${String(error)}`); return 0; }
+  };
+
   // API peers can also be owners; only the authenticated browser peer is allowed.
   return async (action, payload, signal, peer) => {
     if (!peer || peer.id !== connection.browserPeer.id || peer.principal.kind !== 'owner') return failure('FORBIDDEN');
@@ -80,6 +89,7 @@ function createVaultHandler(ctx) {
             secret.includes(10) || secret.includes(13)) return failure('INVALID_PASSWORD');
       }
       const result = await run(action, secret);
+      if (result.ok && (action === 'authorize' || action === 'mount')) result.value.reattached = await repair();
       if (!result.ok || action !== 'status') return result;
       const { publicKey, privateKey } = await keyPair('rsa', { modulusLength: 2048 });
       if (disposed || signal.aborted) return failure('UNAVAILABLE');
