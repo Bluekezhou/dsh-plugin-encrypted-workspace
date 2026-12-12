@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "DSH Encrypted workspace",
+    "title": "Encrypted workspace",
     "description": "Create, unlock and unmount a gocryptfs workspace in Web settings that only registered processes and their children can read, or ask whether the current session uses an encrypted mount."
   }
 }
