@@ -57,3 +57,36 @@ test('official JSONL: create, cold reopen by ID and locked isolation',{skip:!pro
    assert.deepEqual((await b.r.list()).map(x=>x.header.id).sort(),['ordinary','protected']);
   }finally{await b.close();}
 });
+
+test('a delayed vault list cannot overwrite newer additions; listing errors propagate without breaking the queue', async t => {
+  const tmp = await mkdtemp(join(tmpdir(), 'vault-list-')); t.after(() => rm(tmp, { recursive: true, force: true }));
+  const file = join(tmp, 'vault-index.json'), index = new VaultIndex(file);
+  const started = Promise.withResolvers(), slow = Promise.withResolvers();
+  const vault = { list: () => { started.resolve(); return slow.promise; } };
+  const router = new SessionRouter({ list: async () => [] }, async () => vault, tmp, {}, { index });
+  const listing = router.list(); await started.promise;
+  const added = index.record([{ header: { id: 'new', createdAt: 1, cwd: tmp } }], { full: false });
+  // Give a non-serialized update every opportunity to finish before the list.
+  await new Promise(resolve => setImmediate(resolve));
+  slow.resolve([]);
+  await Promise.all([listing, added]);
+  assert.equal(index.matches('new', tmp), true);
+  vault.list = async () => { throw Error('read failed'); };
+  await assert.rejects(router.list(), /read failed/);
+  assert.equal(index.matches('new', tmp), true);
+  vault.list = async () => [];
+  await router.list();
+  assert.deepEqual(index.snapshots(), []);
+});
+
+test('router flush retries the latest dirty snapshot even while the store is locked', async t => {
+  const tmp = await mkdtemp(join(tmpdir(), 'vault-flush-')); t.after(() => rm(tmp, { recursive: true, force: true }));
+  const file = join(tmp, 'vault-index.json'), index = new VaultIndex(file);
+  const router = new SessionRouter({ flush: async () => {} }, async () => undefined, tmp, {}, { index });
+  await mkdir(file);
+  for (const id of ['a', 'b']) await index.record([{ header: { id, createdAt: 1, cwd: tmp } }], { full: false });
+  await rm(file, { recursive: true });
+  await router.flush();
+  const reloaded = new VaultIndex(file); await reloaded.load();
+  assert.deepEqual(reloaded.snapshots().map(s => s.header.id), ['a', 'b']);
+});

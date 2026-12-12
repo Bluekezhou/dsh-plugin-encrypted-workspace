@@ -73,8 +73,8 @@ export class SessionRouter {
     const v = await this.vault(false);
     const rows = [...await this.plain.list(options)];
     if (v) {
-      const stored = await v.list(options); rows.push(...stored);
-      await this.index?.record(stored);
+      const stored = this.index ? await this.index.refresh(() => v.list(options)) : await v.list(options);
+      rows.push(...stored);
     } else if (this.state?.() === 'locked') {
       // Unreadable, but present: listed from the index so Workspaces keep showing them.
       rows.push(...(this.index?.snapshots() ?? []));
@@ -84,7 +84,7 @@ export class SessionRouter {
   }
   async flush() {
     const v = await this.vault(false);
-    const results = await Promise.allSettled([this.plain.flush(),v?.flush()]);
+    const results = await Promise.allSettled([this.plain.flush(),v?.flush(),this.index?.flush()]);
     const errors = results.filter(r=>r.status==='rejected').map(r=>r.reason);
     if(errors.length) throw new AggregateError(errors,'session persistence flush failed');
   }

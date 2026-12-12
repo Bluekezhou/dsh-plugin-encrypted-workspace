@@ -25,7 +25,7 @@ const sameHeader = (left, right) => JSON.stringify(left) === JSON.stringify(righ
  */
 export class VaultIndex {
   constructor(file) {
-    this.file = file; this.entries = new Map(); this.serialized = undefined;
+    this.file = file; this.entries = new Map(); this.dirty = false;
     this.canonical = new Map(); this.tail = Promise.resolve(); this.onError = () => {};
   }
 
@@ -41,8 +41,7 @@ export class VaultIndex {
         if (!usable(id, entry)) continue;
         this.entries.set(id, { header: entry.header, cwd: typeof entry.cwd === 'string' ? entry.cwd : undefined });
       }
-      this.serialized = this.serialize();
-    } catch (error) { this.entries.clear(); this.serialized = undefined; this.report(error); }
+    } catch (error) { this.entries.clear(); this.report(error); }
   }
 
   /** The membership fact: this session's cwd resolved to exactly `path` while the volume was readable. */
@@ -57,7 +56,29 @@ export class VaultIndex {
    * also drops sessions the store no longer holds; a partial one only adds.
    * Persistence failures are reported and never break the persistence caller.
    */
-  async record(snapshots, { full = true } = {}) {
+  record(snapshots, { full = true } = {}) {
+    return this.#enqueue(() => this.#record(snapshots, full));
+  }
+
+  // Order the listing itself with incremental updates: a slow listing taken
+  // before a creation must not erase that session when its read completes.
+  refresh(list) {
+    return this.#enqueue(async () => {
+      const snapshots = await list(); // store failures must reach the caller
+      await this.#record(snapshots, true);
+      return snapshots;
+    });
+  }
+
+  flush() { return this.#enqueue(() => this.#persist()); }
+
+  #enqueue(operation) {
+    const result = this.tail.then(operation);
+    this.tail = result.catch(() => {}); // a failed list must not poison later updates
+    return result;
+  }
+
+  async #record(snapshots, full) {
     try {
       const next = full ? new Map() : new Map(this.entries);
       for (const snapshot of snapshots) {
@@ -65,18 +86,22 @@ export class VaultIndex {
         if (!header || typeof header.id !== 'string') continue;
         next.set(header.id, { header, cwd: header.cwd === undefined ? undefined : await this.canonicalCwd(header.cwd) });
       }
-      if (this.same(next)) return;
-      this.entries = next;
-      const text = this.serialize(); this.serialized = text;
+      if (!this.same(next)) {
+        this.entries = next;
+        this.dirty = true;
+      }
+      await this.#persist();
+    } catch (error) { this.report(error); }
+  }
+
+  async #persist() {
+    if (!this.dirty) return;
+    try {
       const tmp = `${this.file}.${process.pid}.tmp`;
-      this.tail = this.tail.then(async () => {
-        try {
-          await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-          await writeFile(tmp, text, { mode: 0o600 });
-          await rename(tmp, this.file);
-        } catch (error) { this.report(error); }
-      });
-      await this.tail;
+      await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+      await writeFile(tmp, this.serialize(), { mode: 0o600 });
+      await rename(tmp, this.file);
+      this.dirty = false; // only the atomic replacement acknowledges this snapshot
     } catch (error) { this.report(error); }
   }
 

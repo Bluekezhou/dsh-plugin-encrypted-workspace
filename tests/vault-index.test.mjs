@@ -46,3 +46,40 @@ test('unreadable or unknown content starts empty and is reported, never thrown',
   await blocked.record([{ header: header('x', tmp) }]);
   assert.equal(blocked.matches('x', tmp), true); assert.equal(reported.length, 3);
 });
+
+test('failed atomic replacement retries identical snapshots, then skips clean writes', async t => {
+  const tmp = await mkdtemp(join(tmpdir(), 'vault-retry-')); t.after(() => rm(tmp, { recursive: true, force: true }));
+  const file = join(tmp, 'vault-index.json'), index = new VaultIndex(file), errors = [];
+  index.onError = error => { errors.push(error); throw Error('broken logger'); };
+  await mkdir(file); // obstruct rename after the temporary file has been written
+  const rows = [{ header: header('a', tmp) }];
+  await index.record(rows);
+  assert.equal(errors.length, 1);
+  assert.equal(index.matches('a', tmp), true);
+  await rm(file, { recursive: true });
+  await index.record(rows);
+  const reloaded = new VaultIndex(file); await reloaded.load();
+  assert.equal(reloaded.matches('a', tmp), true);
+  const before = await stat(file);
+  await index.record(rows);
+  await index.flush();
+  assert.equal((await stat(file)).ino, before.ino);
+  assert.equal(errors.length, 1);
+});
+
+test('concurrent partial records build on the preceding canonicalized snapshot', async t => {
+  const tmp = await mkdtemp(join(tmpdir(), 'vault-queue-')); t.after(() => rm(tmp, { recursive: true, force: true }));
+  const file = join(tmp, 'vault-index.json'), index = new VaultIndex(file);
+  const slow = Promise.withResolvers(), started = Promise.withResolvers();
+  index.canonicalCwd = async cwd => {
+    if (cwd === 'first') { started.resolve(); await slow.promise; }
+    return cwd;
+  };
+  const add = id => index.record([{ header: header(id, id) }], { full: false });
+  const first = add('first'); await started.promise;
+  const second = add('second');
+  slow.resolve();
+  await Promise.all([first, second]);
+  const reloaded = new VaultIndex(file); await reloaded.load();
+  for (const snapshot of [index, reloaded]) assert.deepEqual(snapshot.snapshots().map(s => s.header.id), ['first', 'second']);
+});
