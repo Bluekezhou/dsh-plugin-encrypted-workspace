@@ -1,3 +1,4 @@
+import { nativeBrowser } from './native-browser.mjs';
 import { execFile } from 'node:child_process';
 import { constants, generateKeyPair, privateDecrypt, randomBytes } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
@@ -41,7 +42,6 @@ function run(action, secret) {
 }
 
 export function createVaultHandler(ctx) {
-  const { connection } = ctx;
   const challenges = new Map();
   let busy = false, disposed = false;
   function consume(token) {
@@ -56,7 +56,7 @@ export function createVaultHandler(ctx) {
 
   // API peers can also be owners; only the authenticated browser peer is allowed.
   return async (action, payload, signal, peer) => {
-    if (!peer || peer.id !== connection.browserPeer.id || peer.principal.kind !== 'owner') return failure('FORBIDDEN');
+    if (!nativeBrowser(ctx, peer)) return failure('FORBIDDEN');
     const keyed = action === 'init' || action === 'mount';
     if ((!keyed && action !== 'status' && action !== 'unmount') ||
         !exact(payload, keyed ? ['challenge', 'ciphertext'] : [])) return failure('INVALID_REQUEST');

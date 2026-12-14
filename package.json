@@ -1,11 +1,12 @@
 {
   "name": "dsh-plugin-encrypted-workspace",
   "version": "0.2.1",
+  "engines": { "dsh": "0.3.0-rc.1" },
   "private": true,
   "type": "module",
   "description": "Inspect the current session directory's Linux mount and launch gocryptfs workspaces readable only by registered process trees.",
   "bin": { "workspace-vault": "./bin/workspace-vault" },
   "exports": { ".": "./index.js", "./client": "./client-vpn.js", "./web-api-v3": "./web-api-v3.js", "./session-service": "./session-service.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["index.js", "client.js", "client-vpn.js", "FORGE-LICENSE.txt", "web-api-v3.js", "mount-status.js", "session-*.js", "vault-index.js", "workspace-membership.js", "workspace-repair.js", "session-routing.patch.yml", "bin", "gate", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "files": ["native-browser.mjs", "index.js", "client.js", "client-vpn.js", "FORGE-LICENSE.txt", "web-api-v3.js", "mount-status.js", "session-*.js", "vault-index.js", "workspace-membership.js", "workspace-repair.js", "session-routing.patch.yml", "bin", "gate", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-settings-general", "@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-client-locale"] } }
 }
